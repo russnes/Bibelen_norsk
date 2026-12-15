@@ -14,6 +14,7 @@ jobs:
     env:
       TAG: build-${{ github.run_number }}
       EPUB: Bibelen_norsk.epub
+      EPUBCHECK_VERSION: "5.1.0"
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
 
@@ -73,6 +74,55 @@ jobs:
               sys.exit(1)
           print(f"OK: {len(names)} entries, OPF = {opf_path}")
           PY
+
+      # Informational only: the source XHTML has many EPUBCheck errors, so this
+      # step is allowed to fail and never blocks the release. The full report is
+      # uploaded as an artifact on the workflow run.
+      - name: Validate with EPUBCheck (informational)
+        continue-on-error: true
+        run: |
+          set -u
+          url="https://github.com/w3c/epubcheck/releases/download/v${EPUBCHECK_VERSION}/epubcheck-${EPUBCHECK_VERSION}.zip"
+          curl -fsSL -o "$RUNNER_TEMP/epubcheck.zip" "$url" \
+            || { echo "::error::Could not download EPUBCheck"; exit 1; }
+          unzip -q "$RUNNER_TEMP/epubcheck.zip" -d "$RUNNER_TEMP"
+
+          status=0
+          java -jar "$RUNNER_TEMP/epubcheck-${EPUBCHECK_VERSION}/epubcheck.jar" "$EPUB" \
+            > epubcheck.log 2>&1 || status=$?
+
+          # Short digest: totals + the most common distinct messages
+          digest() {
+            grep '^Messages:' epubcheck.log
+            echo
+            echo "Most common messages (count, severity(id), text):"
+            grep -E '^(FATAL|ERROR|WARNING)\(' epubcheck.log \
+              | sed -E 's/^([A-Z]+\([A-Z]+-[0-9]+\)): [^ ]+ /\1 /' \
+              | cut -c1-250 | sort | uniq -c | sort -rn | sed -n '1,10p'
+          }
+          digest
+          {
+            echo "### EPUBCheck ${EPUBCHECK_VERSION}"
+            echo '```'
+            digest
+            echo '```'
+            echo "Full report: download the **epubcheck-log** artifact from this run."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo
+          echo "First 30 lines of the full report:"
+          sed -n '1,30p' epubcheck.log
+
+          exit "$status"
+
+      - name: Upload full EPUBCheck report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: epubcheck-log
+          path: epubcheck.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Create or update GitHub release
         run: |
