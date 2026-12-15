@@ -1,0 +1,88 @@
+name: Build EPUB and publish release
+
+on:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: write # needed to create releases and upload assets
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: build-${{ github.run_number }}
+      EPUB: Bibelen_norsk.epub
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build EPUB from src/
+        run: |
+          set -euo pipefail
+          rm -f "$EPUB"
+          cd src
+          # The EPUB spec requires 'mimetype' to be the first entry in the
+          # archive, stored uncompressed and without extra fields.
+          zip -X0 "../$EPUB" mimetype
+          # Then add everything else (-D = no directory entries).
+          zip -Xr9D "../$EPUB" META-INF OEBPS
+
+      - name: Sanity-check EPUB structure
+        run: |
+          set -euo pipefail
+          # (sed instead of head: head closes the pipe early, which trips pipefail)
+          first=$(unzip -Z1 "$EPUB" | sed -n '1p')
+          [ "$first" = "mimetype" ] || { echo "::error::mimetype is not the first entry (got '$first')"; exit 1; }
+          method=$(unzip -Zv "$EPUB" mimetype | grep "compression method")
+          case "$method" in
+            *"none (stored)"*) ;;
+            *) echo "::error::mimetype must be stored uncompressed"; exit 1 ;;
+          esac
+          [ "$(unzip -p "$EPUB" mimetype)" = "application/epub+zip" ] \
+            || { echo "::error::mimetype has unexpected content"; exit 1; }
+
+          # Every file listed in the OPF manifest must exist in the archive
+          python3 - <<'PY'
+          import os, sys, zipfile
+          import xml.etree.ElementTree as ET
+
+          epub = os.environ["EPUB"]
+          z = zipfile.ZipFile(epub)
+          names = set(z.namelist())
+
+          ns = {"c": "urn:oasis:names:tc:opendocument:xmlns:container"}
+          opf_path = ET.fromstring(z.read("META-INF/container.xml")) \
+              .find(".//c:rootfile", ns).attrib["full-path"]
+          base = os.path.dirname(opf_path)
+
+          missing = []
+          for el in ET.fromstring(z.read(opf_path)).iter():
+              if el.tag.endswith("}item"):
+                  p = os.path.normpath(os.path.join(base, el.attrib["href"])).replace(os.sep, "/")
+                  if p not in names:
+                      missing.append(p)
+
+          if missing:
+              print("::error::Manifest lists files missing from the EPUB:")
+              print("\n".join(missing[:20]))
+              sys.exit(1)
+          print(f"OK: {len(names)} entries, OPF = {opf_path}")
+          PY
+
+      - name: Create or update GitHub release
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$EPUB" --clobber
+          else
+            gh release create "$TAG" "$EPUB" \
+              --target "$GITHUB_SHA" \
+              --title "$TAG" \
+              --generate-notes
+          fi
+
